@@ -117,6 +117,51 @@ std::shared_ptr<dolfinx::mesh::Mesh<X>> refine_around_circle(
 }
 
 
+void solve_linear_system(const fem::Form<T>& a,
+                         const fem::Form<T>& L,
+                         fem::Function<T>& x)
+{
+    la::petsc::Matrix A(fem::petsc::create_matrix(a), false);
+
+    la::Vector<T> b(
+        L.function_spaces()[0]->dofmap()->index_map,
+        L.function_spaces()[0]->dofmap()->index_map_bs());
+
+    MatZeroEntries(A.mat());
+
+    fem::assemble_matrix(
+        la::petsc::Matrix::set_block_fn(A.mat(), ADD_VALUES),
+        a,
+        {});
+
+    MatAssemblyBegin(A.mat(), MAT_FINAL_ASSEMBLY);
+    MatAssemblyEnd(A.mat(), MAT_FINAL_ASSEMBLY);
+
+    std::ranges::fill(b.array(), T(0));
+
+    fem::assemble_vector(b.array(), L);
+    b.scatter_rev(std::plus<T>());
+
+    la::petsc::KrylovSolver solver(MPI_COMM_WORLD);
+
+    la::petsc::options::set("ksp_type", "preonly");
+    la::petsc::options::set("pc_type", "lu");
+
+    // Optional if PETSc has MUMPS:
+    // la::petsc::options::set("pc_factor_mat_solver_type", "mumps");
+
+    solver.set_from_options();
+    solver.set_operator(A.mat());
+
+    la::petsc::Vector _x(la::petsc::create_vector_wrap(*x.x()), false);
+    la::petsc::Vector _b(la::petsc::create_vector_wrap(b), false);
+
+    solver.solve(_x.vec(), _b.vec());
+
+    x.x()->scatter_fwd();
+}
+
+
 int main(int argc, char* argv[])
 {
   dolfinx::init_logging(argc, argv);
@@ -168,15 +213,7 @@ int main(int argc, char* argv[])
     // -------------------------------------------------------------------------
     // Function spaces
     // -------------------------------------------------------------------------
-    auto P2 = basix::create_element<U>(
-        basix::element::family::P,
-        basix::cell::type::triangle,
-        2,
-        basix::element::lagrange_variant::unset,
-        basix::element::dpc_variant::unset,
-        false);
-
-    auto P1 = basix::create_element<U>(
+      auto P1 = basix::create_element<U>(
         basix::element::family::P,
         basix::cell::type::triangle,
         1,
@@ -184,37 +221,77 @@ int main(int argc, char* argv[])
         basix::element::dpc_variant::unset,
         false);
 
-    // Velocity: vector P2, shape=(2,)
-    auto V_el = std::make_shared<fem::FiniteElement<U>>(
-        P2, std::vector<std::size_t>{2});
+      auto P2 = basix::create_element<U>(
+          basix::element::family::P,
+          basix::cell::type::triangle,
+          2,
+          basix::element::lagrange_variant::unset,
+          basix::element::dpc_variant::unset,
+          false);
 
-    // Pressure and boundary marker functions: scalar P1
-    auto Q_el = std::make_shared<fem::FiniteElement<U>>(P1);
+      auto P3 = basix::create_element<U>(
+        basix::element::family::P,
+        basix::cell::type::triangle,
+        3,
+        basix::element::lagrange_variant::equispaced,
+        basix::element::dpc_variant::unset,
+        false);
 
-    // Mixed Taylor-Hood element: P2^2 x P1
-    std::vector<std::shared_ptr<const fem::FiniteElement<U>>> sub_elements
-        = {V_el, Q_el};
+      // Primal spaces: P2 velocity, P1 pressure
+      auto V_el = std::make_shared<fem::FiniteElement<U>>(
+          P2, std::vector<std::size_t>{2});
 
-    auto W_el = std::make_shared<fem::FiniteElement<U>>(sub_elements);
+      auto Q_el = std::make_shared<fem::FiniteElement<U>>(P1);
 
-    auto V = std::make_shared<fem::FunctionSpace<U>>(
-        fem::create_functionspace<U>(mesh, V_el));
+      std::vector<std::shared_ptr<const fem::FiniteElement<U>>> primal_sub_elements
+          = {V_el, Q_el};
 
-    auto Q = std::make_shared<fem::FunctionSpace<U>>(
-        fem::create_functionspace<U>(mesh, Q_el));
+      auto W_el = std::make_shared<fem::FiniteElement<U>>(primal_sub_elements);
 
-    auto W = std::make_shared<fem::FunctionSpace<U>>(
-        fem::create_functionspace<U>(mesh, W_el));
+      auto V = std::make_shared<fem::FunctionSpace<U>>(
+          fem::create_functionspace<U>(mesh, V_el));
+
+      auto Q = std::make_shared<fem::FunctionSpace<U>>(
+          fem::create_functionspace<U>(mesh, Q_el));
+
+      auto W = std::make_shared<fem::FunctionSpace<U>>(
+          fem::create_functionspace<U>(mesh, W_el));
+
+      // Adjoint spaces: P3 velocity, P2 pressure
+      auto Va_el = std::make_shared<fem::FiniteElement<U>>(
+          P3, std::vector<std::size_t>{2});
+
+      auto Qa_el = std::make_shared<fem::FiniteElement<U>>(P2);
+
+      std::vector<std::shared_ptr<const fem::FiniteElement<U>>> adjoint_sub_elements
+          = {Va_el, Qa_el};
+
+      auto Wa_el = std::make_shared<fem::FiniteElement<U>>(adjoint_sub_elements);
+
+      auto Va = std::make_shared<fem::FunctionSpace<U>>(
+          fem::create_functionspace<U>(mesh, Va_el));
+
+      auto Qa = std::make_shared<fem::FunctionSpace<U>>(
+          fem::create_functionspace<U>(mesh, Qa_el));
+
+      auto Wa = std::make_shared<fem::FunctionSpace<U>>(
+          fem::create_functionspace<U>(mesh, Wa_el));
 
     // -------------------------------------------------------------------------
     // Coefficients
     // -------------------------------------------------------------------------
-    auto f = std::make_shared<fem::Function<T>>(V);
-    auto uin = std::make_shared<fem::Function<T>>(V);
-    auto ib = std::make_shared<fem::Function<T>>(Q);
-    auto wb = std::make_shared<fem::Function<T>>(Q);
+      auto f = std::make_shared<fem::Function<T>>(V);
+      auto uin = std::make_shared<fem::Function<T>>(V);
 
-    auto C = std::make_shared<fem::Constant<T>>(1.0e3);
+      auto ib = std::make_shared<fem::Function<T>>(Q);
+      auto wb = std::make_shared<fem::Function<T>>(Q);
+      auto bb = std::make_shared<fem::Function<T>>(Q);
+
+      auto psi1 = std::make_shared<fem::Function<T>>(Va);
+      auto psi2 = std::make_shared<fem::Function<T>>(Qa);
+      auto phi3 = std::make_shared<fem::Function<T>>(Va);
+
+      auto C = std::make_shared<fem::Constant<T>>(1.0e3);
 
     // Body force f = (0, 0)
     f->interpolate(
@@ -289,95 +366,143 @@ int main(int argc, char* argv[])
           return {values, {n}};
         });
 
+      // bb = 1 on obstacle/body boundary.
+      // Since this is only used in ds, points on the circular hole boundary
+      // satisfy 0 < x < L and 0 < y < H.
+      bb->interpolate(
+          [](auto x) -> std::pair<std::vector<T>, std::vector<std::size_t>>
+          {
+            constexpr double eps = 1.0e-10;
+
+            const std::size_t n = x.extent(1);
+            std::vector<T> values(n, T(0));
+
+            for (std::size_t p = 0; p < n; ++p)
+            {
+              const auto x0 = x(0, p);
+              const auto y = x(1, p);
+
+              values[p] =
+                  (x0 > eps && x0 < LX - eps && y > eps && y < LY - eps)
+                      ? T(1)
+                      : T(0);
+            }
+
+            return {values, {n}};
+          });
+
+      // psi1 = (0, 0)
+      psi1->interpolate(
+          [](auto x) -> std::pair<std::vector<T>, std::vector<std::size_t>>
+          {
+            const std::size_t n = x.extent(1);
+            std::vector<T> values(2 * n, T(0));
+            return {values, {2, n}};
+          });
+
+      // psi2 = 0
+      psi2->interpolate(
+          [](auto x) -> std::pair<std::vector<T>, std::vector<std::size_t>>
+          {
+            const std::size_t n = x.extent(1);
+            std::vector<T> values(n, T(0));
+            return {values, {n}};
+          });
+
+      // phi3 = (1, 0) on the body-boundary adjoint forcing
+      phi3->interpolate(
+          [](auto x) -> std::pair<std::vector<T>, std::vector<std::size_t>>
+          {
+            const std::size_t n = x.extent(1);
+            std::vector<T> values(2 * n, T(0));
+
+            for (std::size_t p = 0; p < n; ++p)
+            {
+              values[p] = 1.0;
+              values[n + p] = 0.0;
+            }
+
+            return {values, {2, n}};
+          });
+
     // -------------------------------------------------------------------------
     // Forms
     // -------------------------------------------------------------------------
-    fem::Form<T> a = fem::create_form<T>(
-        *form_stokes_a,
-        {W, W},
-        {{"ib", ib}, {"wb", wb}},
-        {{"C", C}},
-        {},
-        {});
+      fem::Form<T> a = fem::create_form<T>(
+      *form_stokes_a,
+      {W, W},
+      {{"ib", ib}, {"wb", wb}, {"bb", bb}},
+      {{"C", C}},
+      {},
+      {});
 
-    fem::Form<T> L_form = fem::create_form<T>(
-        *form_stokes_L,
-        {W},
-        {{"f", f}, {"uin", uin}, {"ib", ib}},
-        {{"C", C}},
-        {},
-        {});
+      fem::Form<T> L_form = fem::create_form<T>(
+          *form_stokes_L,
+          {W},
+          {{"f", f}, {"uin", uin}, {"ib", ib}},
+          {{"C", C}},
+          {},
+          {});
+
+      fem::Form<T> a_adj = fem::create_form<T>(
+          *form_stokes_a_adj,
+          {Wa, Wa},
+          {{"ib", ib}, {"wb", wb}, {"bb", bb}},
+          {{"C", C}},
+          {},
+          {});
+
+      fem::Form<T> L_adj = fem::create_form<T>(
+          *form_stokes_L_adj,
+          {Wa},
+          {{"psi1", psi1}, {"psi2", psi2}, {"phi3", phi3}, {"bb", bb}},
+          {{"C", C}},
+          {},
+          {});
 
     // -------------------------------------------------------------------------
     // Assemble linear system
     // -------------------------------------------------------------------------
-    fem::Function<T> wh(W);
+      fem::Function<T> wh(W);
+      solve_linear_system(a, L_form, wh);
 
-    la::petsc::Matrix A(fem::petsc::create_matrix(a), false);
+      auto uh = wh.sub(0).collapse();
+      auto ph = wh.sub(1).collapse();
 
-    la::Vector<T> b(
-        L_form.function_spaces()[0]->dofmap()->index_map,
-        L_form.function_spaces()[0]->dofmap()->index_map_bs());
+      uh.x()->scatter_fwd();
+      ph.x()->scatter_fwd();
 
-    MatZeroEntries(A.mat());
+      fem::Function<T> wah(Wa);
+      solve_linear_system(a_adj, L_adj, wah);
 
-    fem::assemble_matrix(
-        la::petsc::Matrix::set_block_fn(A.mat(), ADD_VALUES),
-        a,
-        {});
+      auto phih = wah.sub(0).collapse();
+      auto thetah = wah.sub(1).collapse();
 
-    MatAssemblyBegin(A.mat(), MAT_FINAL_ASSEMBLY);
-    MatAssemblyEnd(A.mat(), MAT_FINAL_ASSEMBLY);
-
-    std::ranges::fill(b.array(), T(0));
-
-    fem::assemble_vector(b.array(), L_form);
-    b.scatter_rev(std::plus<T>());
-
-    // -------------------------------------------------------------------------
-    // Solve with direct LU
-    // -------------------------------------------------------------------------
-    la::petsc::KrylovSolver solver(MPI_COMM_WORLD);
-
-    la::petsc::options::set("ksp_type", "preonly");
-    la::petsc::options::set("pc_type", "lu");
-
-    // If PETSc was built with MUMPS, this is often useful:
-    // la::petsc::options::set("pc_factor_mat_solver_type", "mumps");
-
-    solver.set_from_options();
-    solver.set_operator(A.mat());
-
-    la::petsc::Vector _wh(la::petsc::create_vector_wrap(*wh.x()), false);
-    la::petsc::Vector _b(la::petsc::create_vector_wrap(b), false);
-
-    solver.solve(_wh.vec(), _b.vec());
-    wh.x()->scatter_fwd();
-
-    // -------------------------------------------------------------------------
-    // Extract velocity and pressure
-    // -------------------------------------------------------------------------
-    auto uh = wh.sub(0).collapse();
-    auto ph = wh.sub(1).collapse();
-
-    uh.x()->scatter_fwd();
-    ph.x()->scatter_fwd();
+      phih.x()->scatter_fwd();
+      thetah.x()->scatter_fwd();
 
     // -------------------------------------------------------------------------
     // Write output
     // -------------------------------------------------------------------------
-    std::filesystem::create_directories("results-Stokes");
+      std::filesystem::create_directories("results-Stokes");
 
-    io::VTKFile ufile(MPI_COMM_WORLD, "results-Stokes/u.pvd", "w");
-    ufile.write<T>({std::cref(uh)}, 0.0);
+      io::VTKFile ufile(MPI_COMM_WORLD, "results-Stokes/u.pvd", "w");
+      ufile.write<T>({std::cref(uh)}, 0.0);
 
-    io::VTKFile pfile(MPI_COMM_WORLD, "results-Stokes/p.pvd", "w");
-    pfile.write<T>({std::cref(ph)}, 0.0);
+      io::VTKFile pfile(MPI_COMM_WORLD, "results-Stokes/p.pvd", "w");
+      pfile.write<T>({std::cref(ph)}, 0.0);
 
-    if (dolfinx::MPI::rank(MPI_COMM_WORLD) == 0)
-    {
-      std::cout << "Wrote results-Stokes/u.pvd and results-Stokes/p.pvd\n";
-    }
+      io::VTKFile phifile(MPI_COMM_WORLD, "results-Stokes/phi.pvd", "w");
+      phifile.write<T>({std::cref(phih)}, 0.0);
+
+      io::VTKFile thetafile(MPI_COMM_WORLD, "results-Stokes/theta.pvd", "w");
+      thetafile.write<T>({std::cref(thetah)}, 0.0);
+
+      if (dolfinx::MPI::rank(MPI_COMM_WORLD) == 0)
+      {
+          std::cout << "Wrote primal solution: results-Stokes/u.pvd, p.pvd\n";
+          std::cout << "Wrote adjoint solution: results-Stokes/phi.pvd, theta.pvd\n";
+      }
   }
 
   PetscFinalize();
