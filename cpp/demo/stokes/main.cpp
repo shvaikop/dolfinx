@@ -116,6 +116,94 @@ std::shared_ptr<dolfinx::mesh::Mesh<X>> refine_around_circle(
   return msh;
 }
 
+void solve_linear_system_checked(
+    const fem::Form<T>& a,
+    const fem::Form<T>& L,
+    fem::Function<T>& x,
+    const std::string& label
+    ) {
+  la::petsc::Matrix A(fem::petsc::create_matrix(a), false);
+
+  la::Vector<T> b(
+      L.function_spaces()[0]->dofmap()->index_map,
+      L.function_spaces()[0]->dofmap()->index_map_bs());
+
+  MatZeroEntries(A.mat());
+
+  fem::assemble_matrix(
+      la::petsc::Matrix::set_block_fn(A.mat(), ADD_VALUES),
+      a,
+      {});
+
+  MatAssemblyBegin(A.mat(), MAT_FINAL_ASSEMBLY);
+  MatAssemblyEnd(A.mat(), MAT_FINAL_ASSEMBLY);
+
+  std::ranges::fill(b.array(), T(0));
+
+  fem::assemble_vector(b.array(), L);
+  b.scatter_rev(std::plus<T>());
+
+  la::petsc::Vector _x(la::petsc::create_vector_wrap(*x.x()), false);
+  la::petsc::Vector _b(la::petsc::create_vector_wrap(b), false);
+
+  PetscReal bnorm = 0.0;
+  VecNorm(_b.vec(), NORM_2, &bnorm);
+
+  PetscBool missing_diag = PETSC_FALSE;
+  PetscInt missing_row = -1;
+  MatMissingDiagonal(A.mat(), &missing_diag, &missing_row);
+
+  if (dolfinx::MPI::rank(MPI_COMM_WORLD) == 0)
+  {
+    std::cout << "[" << label << "] RHS norm = " << bnorm << "\n";
+
+    if (missing_diag)
+    {
+      std::cout << "[" << label
+                << "] WARNING: missing diagonal at row "
+                << missing_row << "\n";
+    }
+  }
+
+  KSP ksp;
+  KSPCreate(MPI_COMM_WORLD, &ksp);
+  KSPSetOperators(ksp, A.mat(), A.mat());
+
+  KSPSetType(ksp, KSPPREONLY);
+
+  PC pc;
+  KSPGetPC(ksp, &pc);
+  PCSetType(pc, PCLU);
+
+  KSPSetFromOptions(ksp);
+
+  KSPSolve(ksp, _b.vec(), _x.vec());
+
+  KSPConvergedReason reason;
+  KSPGetConvergedReason(ksp, &reason);
+
+  PetscReal rnorm = 0.0;
+  KSPGetResidualNorm(ksp, &rnorm);
+
+  if (dolfinx::MPI::rank(MPI_COMM_WORLD) == 0)
+  {
+    std::cout << "[" << label << "] KSP reason = "
+              << static_cast<int>(reason)
+              << ", residual norm = " << rnorm << "\n";
+  }
+
+  if (reason < 0)
+  {
+    KSPDestroy(&ksp);
+    throw std::runtime_error(
+        "PETSc solve failed for system '" + label + "'");
+  }
+
+  KSPDestroy(&ksp);
+
+  x.x()->scatter_fwd();
+}
+
 
 void solve_linear_system(const fem::Form<T>& a,
                          const fem::Form<T>& L,
@@ -161,6 +249,35 @@ void solve_linear_system(const fem::Form<T>& a,
     x.x()->scatter_fwd();
 }
 
+template <typename T>
+void print_function_range(const dolfinx::fem::Function<T>& f,
+                          const std::string& name)
+{
+    const auto& values = f.x()->array();
+
+    double local_min = std::numeric_limits<double>::infinity();
+    double local_max = -std::numeric_limits<double>::infinity();
+
+    for (const auto& z : values)
+    {
+        const double v = std::real(z);
+        local_min = std::min(local_min, v);
+        local_max = std::max(local_max, v);
+    }
+
+    double global_min = 0.0;
+    double global_max = 0.0;
+
+    MPI_Allreduce(&local_min, &global_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&local_max, &global_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
+    if (dolfinx::MPI::rank(MPI_COMM_WORLD) == 0)
+    {
+        std::cout << name << " range: ["
+                  << global_min << ", " << global_max << "]\n";
+    }
+}
+
 
 int main(int argc, char* argv[])
 {
@@ -176,7 +293,7 @@ int main(int argc, char* argv[])
 
     // Default meshio XDMF grid name is normally "Grid".
     // If your file was written by DOLFINx and the grid name is "mesh",
-    // run: ./demo_stokes stokes_drag_mesh.xdmf mesh
+    // run: ./demo_stokes stokes_drag_mesh.xdmf mess
     const std::string mesh_filename
         = argc > 1 ? std::string(argv[1]) : "stokes_drag_mesh.xdmf";
 
@@ -478,7 +595,8 @@ bb->interpolate(
     // Assemble linear system
     // -------------------------------------------------------------------------
       fem::Function<T> wh(W);
-      solve_linear_system(a, L_form, wh);
+      // solve_linear_system(a, L_form, wh);
+      solve_linear_system_checked(a, L_form, wh, "primal");
 
       auto uh = wh.sub(0).collapse();
       auto ph = wh.sub(1).collapse();
@@ -487,13 +605,76 @@ bb->interpolate(
       ph.x()->scatter_fwd();
 
       fem::Function<T> wah(Wa);
-      solve_linear_system(a_adj, L_adj, wah);
+      // solve_linear_system(a_adj, L_adj, wah);
+      solve_linear_system_checked(a_adj, L_adj, wah, "adjoint");
 
-      auto phih = wah.sub(0).collapse();
-      auto thetah = wah.sub(1).collapse();
+      // Raw adjoint solution in adjoint spaces:
+      //   phi_raw   in Va = P3 vector
+      //   theta_raw in Qa = P2 scalar
+      auto phi_raw = std::make_shared<fem::Function<T>>(wah.sub(0).collapse());
+      auto theta_raw = std::make_shared<fem::Function<T>>(wah.sub(1).collapse());
 
-      phih.x()->scatter_fwd();
-      thetah.x()->scatter_fwd();
+      phi_raw->x()->scatter_fwd();
+      theta_raw->x()->scatter_fwd();
+
+
+      // -------------------------------------------------------------------------
+      // L2 projection:
+      //   phi_raw   -> V = P2 vector
+      //   theta_raw -> Q = P1 scalar
+      //
+      // This matches:
+      //   phi_fcn   = project(phi, V)
+      //   theta_fcn = project(theta, Q)
+      // -------------------------------------------------------------------------
+
+      fem::Form<T> a_phi_proj = fem::create_form<T>(
+          *form_stokes_a_phi_proj,
+          {V, V},
+          {},
+          {},
+          {},
+          {});
+
+      fem::Form<T> L_phi_proj = fem::create_form<T>(
+          *form_stokes_L_phi_proj,
+          {V},
+          {{"phi_src", phi_raw}},
+          {},
+          {},
+          {});
+
+      fem::Form<T> a_theta_proj = fem::create_form<T>(
+          *form_stokes_a_theta_proj,
+          {Q, Q},
+          {},
+          {},
+          {},
+          {});
+
+      fem::Form<T> L_theta_proj = fem::create_form<T>(
+          *form_stokes_L_theta_proj,
+          {Q},
+          {{"theta_src", theta_raw}},
+          {},
+          {},
+          {});
+
+      fem::Function<T> phi_fcn(V);
+      fem::Function<T> theta_fcn(Q);
+
+      solve_linear_system(a_phi_proj, L_phi_proj, phi_fcn);
+      solve_linear_system(a_theta_proj, L_theta_proj, theta_fcn);
+
+      phi_fcn.x()->scatter_fwd();
+      theta_fcn.x()->scatter_fwd();
+
+      print_function_range(uh, "u");
+      print_function_range(ph, "p");
+      print_function_range(*phi_raw, "phi_raw");
+      print_function_range(*theta_raw, "theta_raw");
+      print_function_range(phi_fcn, "phi projected");
+      print_function_range(theta_fcn, "theta projected");
 
     // -------------------------------------------------------------------------
     // Write output
@@ -507,10 +688,10 @@ bb->interpolate(
       pfile.write<T>({std::cref(ph)}, 0.0);
 
       io::VTKFile phifile(MPI_COMM_WORLD, "results-Stokes/phi.pvd", "w");
-      phifile.write<T>({std::cref(phih)}, 0.0);
+      phifile.write<T>({std::cref(phi_fcn)}, 0.0);
 
       io::VTKFile thetafile(MPI_COMM_WORLD, "results-Stokes/theta.pvd", "w");
-      thetafile.write<T>({std::cref(thetah)}, 0.0);
+      thetafile.write<T>({std::cref(theta_fcn)}, 0.0);
 
       if (dolfinx::MPI::rank(MPI_COMM_WORLD) == 0)
       {
