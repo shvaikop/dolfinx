@@ -325,71 +325,85 @@ int main(int argc, char* argv[])
         });
 
     // ib = 1 on inflow x = 0, otherwise 0
-    ib->interpolate(
-        [](auto x) -> std::pair<std::vector<T>, std::vector<std::size_t>>
-        {
-          constexpr double XMIN = 0.0;
-          constexpr double eps = 1.0e-10;
+ib->interpolate(
+    [](auto x) -> std::pair<std::vector<T>, std::vector<std::size_t>>
+    {
+      constexpr double XMIN = 0.0;
+      constexpr double eps = 1.0e-10;
 
-          const std::size_t n = x.extent(1);
-          std::vector<T> values(n, T(0));
+      const std::size_t n = x.extent(1);
+      std::vector<T> values(n, T(0));
 
-          for (std::size_t p = 0; p < n; ++p)
-          {
-            const auto x0 = x(0, p);
-            values[p] = std::abs(x0 - XMIN) < eps ? T(1) : T(0);
-          }
+      for (std::size_t p = 0; p < n; ++p)
+      {
+        const double x0 = x(0, p);
+        values[p] = std::abs(x0 - XMIN) < eps ? T(1) : T(0);
+      }
 
-          return {values, {n}};
-        });
+      return {values, {n}};
+    });
 
-    // wb = 1 on top/bottom walls and obstacle boundary, but not inlet/outlet.
-    //
-    // Since this is only used inside ds, it is evaluated on exterior facets.
-    // For your circular obstacle, exterior boundary points satisfy 0 < x < L.
-    wb->interpolate(
-        [](auto x) -> std::pair<std::vector<T>, std::vector<std::size_t>>
-        {
-          constexpr double XMIN = 0.0;
-          constexpr double XMAX = 4.0;
-          constexpr double eps = 1.0e-10;
 
-          const std::size_t n = x.extent(1);
-          std::vector<T> values(n, T(0));
+// wb = 1 only on top and bottom walls, y = 0 or y = H.
+// Important: this should NOT include the obstacle boundary.
+wb->interpolate(
+    [](auto x) -> std::pair<std::vector<T>, std::vector<std::size_t>>
+    {
+      constexpr double YMIN = 0.0;
+      constexpr double YMAX = 4.0;
+      constexpr double eps = 1.0e-10;
 
-          for (std::size_t p = 0; p < n; ++p)
-          {
-            const auto x0 = x(0, p);
-            values[p] = (x0 > XMIN + eps && x0 < XMAX - eps) ? T(1) : T(0);
-          }
+      const std::size_t n = x.extent(1);
+      std::vector<T> values(n, T(0));
 
-          return {values, {n}};
-        });
+      for (std::size_t p = 0; p < n; ++p)
+      {
+        const double y = x(1, p);
 
-      // bb = 1 on obstacle/body boundary.
-      // Since this is only used in ds, points on the circular hole boundary
-      // satisfy 0 < x < L and 0 < y < H.
-      bb->interpolate(
-          [](auto x) -> std::pair<std::vector<T>, std::vector<std::size_t>>
-          {
-            constexpr double eps = 1.0e-10;
+        values[p] =
+            (std::abs(y - YMIN) < eps || std::abs(y - YMAX) < eps)
+                ? T(1)
+                : T(0);
+      }
 
-            const std::size_t n = x.extent(1);
-            std::vector<T> values(n, T(0));
+      return {values, {n}};
+    });
 
-            for (std::size_t p = 0; p < n; ++p)
-            {
-              const auto x0 = x(0, p);
-              const auto y = x(1, p);
 
-              values[p] =
-                  (x0 > eps && x0 < LX - eps && y > eps && y < LY - eps)
-                      ? T(1)
-                      : T(0);
-            }
+// bb = 1 on the obstacle/body boundary.
+// Since bb is only used inside ds, this means:
+// exterior boundary but not x=0, x=L, y=0, y=H.
+//
+// This matches the original Python expression:
+//
+// x[0] > XMIN + DOLFIN_EPS && x[0] < XMAX - DOLFIN_EPS &&
+// x[1] > YMIN + DOLFIN_EPS && x[1] < YMAX - DOLFIN_EPS
+bb->interpolate(
+    [](auto x) -> std::pair<std::vector<T>, std::vector<std::size_t>>
+    {
+      constexpr double XMIN = 0.0;
+      constexpr double XMAX = 4.0;
+      constexpr double YMIN = 0.0;
+      constexpr double YMAX = 4.0;
+      constexpr double eps = 1.0e-10;
 
-            return {values, {n}};
-          });
+      const std::size_t n = x.extent(1);
+      std::vector<T> values(n, T(0));
+
+      for (std::size_t p = 0; p < n; ++p)
+      {
+        const double x0 = x(0, p);
+        const double y = x(1, p);
+
+        values[p] =
+            (x0 > XMIN + eps && x0 < XMAX - eps
+             && y > YMIN + eps && y < YMAX - eps)
+                ? T(1)
+                : T(0);
+      }
+
+      return {values, {n}};
+    });
 
       // psi1 = (0, 0)
       psi1->interpolate(
