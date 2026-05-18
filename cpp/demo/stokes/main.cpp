@@ -22,6 +22,9 @@
 #include <utility>
 #include <vector>
 
+#include <fstream>
+#include <iomanip>
+
 #include <array>
 #include <stdexcept>
 
@@ -39,6 +42,13 @@ struct CellMetric
     std::array<double, 2> dir_weak = {0.0, 1.0};
 
     double anis_ratio = 1.0;
+};
+
+struct MetricTensor2D
+{
+    double m11 = 1.0;
+    double m12 = 0.0;
+    double m22 = 1.0;
 };
 
 
@@ -115,6 +125,309 @@ inline CellMetric compute_metric_from_hessian(
         / (std::abs(m.lambda2) + 1.0e-12));
 
     return m;
+}
+
+MetricTensor2D metric_from_hessian_metric(
+    const CellMetric& c,
+    double h_min,
+    double h_max,
+    double scale,
+    double max_anisotropy)
+{
+    if (!(h_min > 0.0) || !(h_max > h_min) || !(scale > 0.0)
+        || !(max_anisotropy >= 1.0))
+    {
+        throw std::runtime_error("Invalid metric parameters");
+    }
+
+    constexpr double eps = 1.0e-12;
+
+    double e1x = c.dir_strong[0];
+    double e1y = c.dir_strong[1];
+
+    const double enorm = std::sqrt(e1x * e1x + e1y * e1y);
+
+    if (!std::isfinite(enorm) || enorm < 1.0e-14)
+    {
+        e1x = 1.0;
+        e1y = 0.0;
+    }
+    else
+    {
+        e1x /= enorm;
+        e1y /= enorm;
+    }
+
+    // Perpendicular direction.
+    const double e2x = -e1y;
+    const double e2y = e1x;
+
+    const double k1 = std::isfinite(c.lambda1) ? std::abs(c.lambda1) : 0.0;
+    const double k2 = std::isfinite(c.lambda2) ? std::abs(c.lambda2) : 0.0;
+
+    double h1 = scale / std::sqrt(k1 + eps);
+    double h2 = scale / std::sqrt(k2 + eps);
+
+    h1 = std::clamp(h1, h_min, h_max);
+    h2 = std::clamp(h2, h_min, h_max);
+
+    // Limit anisotropy h_large / h_small.
+    if (h1 > h2 * max_anisotropy)
+        h1 = h2 * max_anisotropy;
+
+    if (h2 > h1 * max_anisotropy)
+        h2 = h1 * max_anisotropy;
+
+    // Clamp again after anisotropy limiting.
+    h1 = std::clamp(h1, h_min, h_max);
+    h2 = std::clamp(h2, h_min, h_max);
+
+    const double mu1 = 1.0 / (h1 * h1);
+    const double mu2 = 1.0 / (h2 * h2);
+
+    MetricTensor2D M;
+
+    M.m11 = mu1 * e1x * e1x + mu2 * e2x * e2x;
+    M.m12 = mu1 * e1x * e1y + mu2 * e2x * e2y;
+    M.m22 = mu1 * e1y * e1y + mu2 * e2y * e2y;
+
+    const double det = M.m11 * M.m22 - M.m12 * M.m12;
+
+    // Final repair: fall back to isotropic metric if anything is invalid.
+    if (!std::isfinite(M.m11)
+        || !std::isfinite(M.m12)
+        || !std::isfinite(M.m22)
+        || M.m11 <= 0.0
+        || M.m22 <= 0.0
+        || det <= 0.0)
+    {
+        const double h = h_max;
+        const double mu = 1.0 / (h * h);
+
+        M.m11 = mu;
+        M.m12 = 0.0;
+        M.m22 = mu;
+    }
+
+    return M;
+}
+
+template <std::floating_point X>
+void write_gmsh_metric_pos(
+    std::shared_ptr<dolfinx::mesh::Mesh<X>> mesh,
+    std::span<const MetricTensor2D> metrics,
+    const std::string& filename)
+{
+  // This writer is intended for serial runs.
+  // In parallel, each rank owns only part of the mesh, so you would need
+  // to gather cells/metrics on rank 0 or write one file per rank.
+  int mpi_size = 1;
+  MPI_Comm_size(mesh->comm(), &mpi_size);
+
+  if (mpi_size != 1)
+  {
+    throw std::runtime_error(
+        "write_gmsh_metric_pos currently supports serial runs only.");
+  }
+
+  auto topology = mesh->topology_mutable();
+  const int tdim = topology->dim();
+
+  if (tdim != 2)
+    throw std::runtime_error("write_gmsh_metric_pos expects a 2D mesh.");
+
+  const auto cell_map = topology->index_map(tdim);
+  const std::int32_t num_owned_cells = cell_map->size_local();
+
+  if (static_cast<std::int32_t>(metrics.size()) < num_owned_cells)
+    throw std::runtime_error("Not enough metric tensors.");
+
+  const std::span<const X> x = mesh->geometry().x();
+  const auto& geom_dofmap = mesh->geometry().dofmap();
+
+  const std::size_t num_geom_dofs_per_cell = geom_dofmap.extent(1);
+
+  if (num_geom_dofs_per_cell < 3)
+    throw std::runtime_error("Expected at least 3 geometry dofs per triangle.");
+
+  // Infer coordinate stride directly from the geometry dofmap and x array.
+  // This avoids assuming that mesh->geometry().dim() equals the storage stride.
+  std::int32_t max_gdof = -1;
+
+  for (std::int32_t cell = 0; cell < num_owned_cells; ++cell)
+  {
+    for (std::size_t j = 0; j < num_geom_dofs_per_cell; ++j)
+    {
+      max_gdof = std::max<std::int32_t>(
+          max_gdof,
+          geom_dofmap(cell, j));
+    }
+  }
+
+  if (max_gdof < 0)
+    throw std::runtime_error("Could not infer geometry dof count.");
+
+  const std::size_t num_geometry_points =
+      static_cast<std::size_t>(max_gdof) + 1;
+
+  if (x.size() % num_geometry_points != 0)
+  {
+    throw std::runtime_error(
+        "geometry().x() size is not divisible by number of geometry dofs.");
+  }
+
+  const std::size_t coord_stride = x.size() / num_geometry_points;
+
+  if (coord_stride < 2)
+    throw std::runtime_error("Expected at least x/y coordinates.");
+
+  if (dolfinx::MPI::rank(mesh->comm()) == 0)
+  {
+    std::cout << "Gmsh metric writer:\n";
+    std::cout << "  num_owned_cells     = " << num_owned_cells << "\n";
+    std::cout << "  geometry dofs/cell  = " << num_geom_dofs_per_cell << "\n";
+    std::cout << "  num_geometry_points = " << num_geometry_points << "\n";
+    std::cout << "  x.size()            = " << x.size() << "\n";
+    std::cout << "  inferred stride     = " << coord_stride << "\n";
+  }
+
+  auto point_xy = [&](std::int32_t gdof) -> std::array<double, 2>
+  {
+    const std::size_t i = static_cast<std::size_t>(gdof) * coord_stride;
+
+    return {
+        static_cast<double>(x[i + 0]),
+        static_cast<double>(x[i + 1])
+    };
+  };
+
+  std::ofstream out(filename);
+
+  if (!out)
+    throw std::runtime_error("Could not open metric output file: " + filename);
+
+  out << std::setprecision(17);
+  out << "View \"metric\" {\n";
+
+  auto write_tensor = [&](const MetricTensor2D& M)
+  {
+    // 3x3 row-major tensor:
+    //
+    // [m11 m12 0
+    //  m12 m22 0
+    //  0   0   1]
+    out << M.m11 << "," << M.m12 << "," << 0.0 << ","
+        << M.m12 << "," << M.m22 << "," << 0.0 << ","
+        << 0.0   << "," << 0.0   << "," << 1.0;
+  };
+
+  auto dist = [](const std::array<double, 2>& a,
+                 const std::array<double, 2>& b)
+  {
+    const double dx = a[0] - b[0];
+    const double dy = a[1] - b[1];
+    return std::sqrt(dx * dx + dy * dy);
+  };
+
+  for (std::int32_t cell = 0; cell < num_owned_cells; ++cell)
+  {
+    // For linear triangle geometry, local geometry dofs 0, 1, 2 are corners.
+    const auto p0 = point_xy(geom_dofmap(cell, 0));
+    const auto p1 = point_xy(geom_dofmap(cell, 1));
+    const auto p2 = point_xy(geom_dofmap(cell, 2));
+
+    if (dolfinx::MPI::rank(mesh->comm()) == 0 && cell < 10)
+    {
+      const double l01 = dist(p0, p1);
+      const double l12 = dist(p1, p2);
+      const double l20 = dist(p2, p0);
+
+      std::cout << "metric.pos cell " << cell
+                << " p0=(" << p0[0] << "," << p0[1] << ")"
+                << " p1=(" << p1[0] << "," << p1[1] << ")"
+                << " p2=(" << p2[0] << "," << p2[1] << ")"
+                << " edges=(" << l01 << "," << l12 << "," << l20 << ")"
+                << "\n";
+    }
+
+    const MetricTensor2D& M = metrics[cell];
+
+    out << "TT("
+        << p0[0] << "," << p0[1] << ",0,"
+        << p1[0] << "," << p1[1] << ",0,"
+        << p2[0] << "," << p2[1] << ",0"
+        << "){";
+
+    // Tensor values at the three triangle vertices.
+    // For a cellwise constant metric, repeat the same tensor three times.
+    write_tensor(M);
+    out << ",";
+    write_tensor(M);
+    out << ",";
+    write_tensor(M);
+
+    out << "};\n";
+  }
+
+  out << "};\n";
+
+  if (dolfinx::MPI::rank(mesh->comm()) == 0)
+  {
+    std::cout << "Wrote Gmsh metric field to " << filename << "\n";
+  }
+}
+
+void print_metric_tensor_diagnostics(
+    std::span<const MetricTensor2D> metrics)
+{
+    long long bad = 0;
+    long long nonfinite = 0;
+
+    double min_m11 = std::numeric_limits<double>::infinity();
+    double max_m11 = -std::numeric_limits<double>::infinity();
+
+    double min_m22 = std::numeric_limits<double>::infinity();
+    double max_m22 = -std::numeric_limits<double>::infinity();
+
+    double min_det = std::numeric_limits<double>::infinity();
+    double max_det = -std::numeric_limits<double>::infinity();
+
+    for (const MetricTensor2D& M : metrics)
+    {
+        const double det = M.m11 * M.m22 - M.m12 * M.m12;
+
+        if (!std::isfinite(M.m11)
+            || !std::isfinite(M.m12)
+            || !std::isfinite(M.m22)
+            || !std::isfinite(det))
+        {
+            ++nonfinite;
+            continue;
+        }
+
+        min_m11 = std::min(min_m11, M.m11);
+        max_m11 = std::max(max_m11, M.m11);
+
+        min_m22 = std::min(min_m22, M.m22);
+        max_m22 = std::max(max_m22, M.m22);
+
+        min_det = std::min(min_det, det);
+        max_det = std::max(max_det, det);
+
+        if (M.m11 <= 0.0 || M.m22 <= 0.0 || det <= 0.0)
+            ++bad;
+    }
+
+    if (dolfinx::MPI::rank(MPI_COMM_WORLD) == 0)
+    {
+        std::cout << "Gmsh metric diagnostics:\n";
+        std::cout << "  count     = " << metrics.size() << "\n";
+        std::cout << "  nonfinite = " << nonfinite << "\n";
+        std::cout << "  non-SPD   = " << bad << "\n";
+        std::cout << "  m11 range = [" << min_m11 << ", " << max_m11 << "]\n";
+        std::cout << "  m22 range = [" << min_m22 << ", " << max_m22 << "]\n";
+        std::cout << "  det range = [" << min_det << ", " << max_det << "]\n";
+    }
 }
 
 template <typename T>
@@ -1097,6 +1410,10 @@ bb->interpolate(
 
     const auto& Hvals = H_phi_x->x()->array();
 
+      // Store one Hessian-based metric per owned cell.
+      // You can use this later for directional refinement or Gmsh metric export.
+      std::vector<CellMetric> cell_metric(num_owned_cells);
+
     fem::Function<T> curvature(Rspace);
     fem::Function<T> anis(Rspace);
     fem::Function<T> strong_dir(Dspace);
@@ -1185,25 +1502,49 @@ bb->interpolate(
     std::array<double, 2> e1;
     std::array<double, 2> e2;
 
-    // Sort by absolute curvature magnitude, descending
-    if (std::abs(lam_a) >= std::abs(lam_b))
-    {
-        lambda1 = lam_a;
-        lambda2 = lam_b;
-        e1 = e_a;
-        e2 = e_b;
-    }
-    else
-    {
-        lambda1 = lam_b;
-        lambda2 = lam_a;
-        e1 = e_b;
-        e2 = e_a;
-    }
+    // // Sort by absolute curvature magnitude, descending
+    // if (std::abs(lam_a) >= std::abs(lam_b))
+    // {
+    //     lambda1 = lam_a;
+    //     lambda2 = lam_b;
+    //     e1 = e_a;
+    //     e2 = e_b;
+    // }
+    // else
+    // {
+    //     lambda1 = lam_b;
+    //     lambda2 = lam_a;
+    //     e1 = e_b;
+    //     e2 = e_a;
+    // }
 
-    const double anis_ratio = std::sqrt(
-        (std::abs(lambda1) + 1.0e-12)
-        / (std::abs(lambda2) + 1.0e-12));
+    // const double anis_ratio = std::sqrt(
+    //     (std::abs(lambda1) + 1.0e-12)
+    //     / (std::abs(lambda2) + 1.0e-12));
+
+        CellMetric m;
+
+        // Sort by absolute curvature magnitude, descending.
+        if (std::abs(lam_a) >= std::abs(lam_b))
+        {
+            m.lambda1 = lam_a;
+            m.lambda2 = lam_b;
+            m.dir_strong = e_a;
+            m.dir_weak = e_b;
+        }
+        else
+        {
+            m.lambda1 = lam_b;
+            m.lambda2 = lam_a;
+            m.dir_strong = e_b;
+            m.dir_weak = e_a;
+        }
+
+        m.anis_ratio = std::sqrt(
+            (std::abs(m.lambda1) + 1.0e-12)
+            / (std::abs(m.lambda2) + 1.0e-12));
+
+        cell_metric[cell] = m;
 
     // Debug first few cells
     if (dolfinx::MPI::rank(MPI_COMM_WORLD) == 0 && cell < 10)
@@ -1213,10 +1554,11 @@ bb->interpolate(
                 << "; " << Hloc[2] << ", " << Hloc[3] << "]"
                 << " sym=[" << Hxx << ", " << Hxy
                 << "; " << Hxy << ", " << Hyy << "]"
-                << " lambda1=" << lambda1
-                << " lambda2=" << lambda2
-                << " anis=" << anis_ratio
-                << " e1=(" << e1[0] << ", " << e1[1] << ")"
+                << " lambda1=" << m.lambda1
+                << " lambda2=" << m.lambda2
+                << " anis=" << m.anis_ratio
+                << " e1=(" << m.dir_strong[0]
+                << ", " << m.dir_strong[1] << ")"
                 << "\n";
     }
 
@@ -1228,8 +1570,8 @@ bb->interpolate(
         {
         const std::int32_t d = rdofs[0];
 
-        curv_vals[d] = std::abs(lambda1);
-        anis_vals[d] = anis_ratio;
+        curv_vals[d] = std::abs(m.lambda1);
+        anis_vals[d] = m.anis_ratio;
         }
         else
         {
@@ -1245,13 +1587,13 @@ bb->interpolate(
         {
         const std::int32_t d = ddofs[0];
 
-        dir_vals[2 * d + 0] = std::abs(lambda1) * e1[0];
-        dir_vals[2 * d + 1] = std::abs(lambda1) * e1[1];
+        dir_vals[2 * d + 0] = std::abs(m.lambda1) * m.dir_strong[0];
+        dir_vals[2 * d + 1] = std::abs(m.lambda1) * m.dir_strong[1];
         }
         else if (Dbs == 1 && ddofs.size() >= 2)
         {
-        dir_vals[ddofs[0]] = std::abs(lambda1) * e1[0];
-        dir_vals[ddofs[1]] = std::abs(lambda1) * e1[1];
+        dir_vals[ddofs[0]] = std::abs(m.lambda1) * m.dir_strong[0];
+        dir_vals[ddofs[1]] = std::abs(m.lambda1) * m.dir_strong[1];
         }
         else
         {
@@ -1267,6 +1609,51 @@ bb->interpolate(
     print_vector_diagnostics<T>(curvature.x()->array(), "curvature abs_lambda1 dofs");
     print_vector_diagnostics<T>(anis.x()->array(), "anis_ratio dofs");
     print_vector_diagnostics<T>(strong_dir.x()->array(), "strong_dir dofs");
+
+      // const double h_min = 0.04;
+      // const double h_max = 0.30;
+      // const double scale = 0.5;
+      // const double max_anisotropy = 10.0;
+      const double h_min = 0.025;
+      const double h_max = 0.25;
+      const double scale = 0.30;
+      const double max_anisotropy = 15.0;
+
+    //   std::vector<MetricTensor2D> metrics(num_owned_cells);
+
+    //     const double h = 0.15;
+    //     const double mu = 1.0 / (h * h);
+
+    //     for (std::int32_t cell = 0; cell < num_owned_cells; ++cell)
+    //     {
+    //     metrics[cell].m11 = mu;
+    //     metrics[cell].m12 = 0.0;
+    //     metrics[cell].m22 = mu;
+    //     }
+
+    //     write_gmsh_metric_pos<U>(
+    //         mesh,
+    //         std::span<const MetricTensor2D>(metrics.data(), metrics.size()),
+    //         "metric.pos");
+
+      std::vector<MetricTensor2D> metrics(num_owned_cells);
+
+      for (std::int32_t cell = 0; cell < num_owned_cells; ++cell)
+      {
+          metrics[cell] = metric_from_hessian_metric(
+              cell_metric[cell],
+              h_min,
+              h_max,
+              scale,
+              max_anisotropy);
+      }
+
+      print_metric_tensor_diagnostics(std::span<const MetricTensor2D>(metrics.data(), metrics.size()));
+
+      write_gmsh_metric_pos<U>(
+        mesh,
+        std::span<const MetricTensor2D>(metrics.data(), metrics.size()),
+        "metric_real.pos");
 
     // -------------------------------------------------------------------------
     // Write output
