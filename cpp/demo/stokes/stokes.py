@@ -140,6 +140,55 @@ L_phi_proj = inner(phi_src, phi_proj_test) * dx
 a_theta_proj = theta_proj_trial * theta_proj_test * dx
 L_theta_proj = theta_src * theta_proj_test * dx
 
+
+# -------------------------------------------------------------------------
+# Hessian metric for drag sensitivity
+#
+# Legacy DOLFIN equivalent:
+#   PhiComp = FunctionSpace(mesh, "CG", 3)
+#   phi_x_fcn = project(phi[0], PhiComp)
+#
+#   Tspace = TensorFunctionSpace(mesh, "DG", 0)
+#   H_phi_x = project(grad(grad(phi_x_fcn)), Tspace)
+# -------------------------------------------------------------------------
+
+PhiCompEl = element(
+    "Lagrange",
+    "triangle",
+    3,
+    lagrange_variant=LagrangeVariant.equispaced,
+)
+
+TEl = element(
+    "DG",
+    "triangle",
+    0,
+    shape=(2, 2),
+)
+
+PhiComp = FunctionSpace(mesh, PhiCompEl)
+Tspace = FunctionSpace(mesh, TEl)
+
+# Project x-component of adjoint velocity to scalar CG3
+phi_for_x = Coefficient(Va)
+
+phi_x_trial = TrialFunction(PhiComp)
+phi_x_test = TestFunction(PhiComp)
+
+a_phi_x_proj = phi_x_trial * phi_x_test * dx
+L_phi_x_proj = phi_for_x[0] * phi_x_test * dx
+
+# Project Hessian to DG0 tensor space
+phi_x_src = Coefficient(PhiComp)
+
+H_trial = TrialFunction(Tspace)
+H_test = TestFunction(Tspace)
+
+a_H_phi_x = inner(H_trial, H_test) * dx
+L_H_phi_x = inner(grad(grad(phi_x_src)), H_test) * dx
+
+
+# Exported forms
 forms = [
     a,
     L,
@@ -149,4 +198,8 @@ forms = [
     L_phi_proj,
     a_theta_proj,
     L_theta_proj,
+    a_phi_x_proj,
+    L_phi_x_proj,
+    a_H_phi_x,
+    L_H_phi_x,
 ]

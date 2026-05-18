@@ -22,10 +22,177 @@
 #include <utility>
 #include <vector>
 
+#include <array>
+#include <stdexcept>
+
 using namespace dolfinx;
 
 using T = PetscScalar;
 using U = typename dolfinx::scalar_value_t<T>;
+
+struct CellMetric
+{
+    double lambda1 = 0.0;
+    double lambda2 = 0.0;
+
+    std::array<double, 2> dir_strong = {1.0, 0.0};
+    std::array<double, 2> dir_weak = {0.0, 1.0};
+
+    double anis_ratio = 1.0;
+};
+
+
+inline std::array<double, 2> eigenvector_symmetric_2x2(
+    double a,
+    double b,
+    double d,
+    double lambda)
+{
+    // Matrix:
+    // [a b]
+    // [b d]
+    //
+    // One eigenvector is [b, lambda - a].
+    double vx = b;
+    double vy = lambda - a;
+
+    const double n = std::sqrt(vx * vx + vy * vy);
+
+    if (n > 1.0e-14)
+        return {vx / n, vy / n};
+
+    // Diagonal or near-diagonal fallback.
+    if (std::abs(a - lambda) < std::abs(d - lambda))
+        return {1.0, 0.0};
+
+    return {0.0, 1.0};
+}
+
+
+inline CellMetric compute_metric_from_hessian(
+    double H00,
+    double H01,
+    double H10,
+    double H11)
+{
+    // Symmetrize, matching the Python code:
+    //
+    // Hmat = 0.5 * (Hmat + Hmat.T)
+    const double a = H00;
+    const double b = 0.5 * (H01 + H10);
+    const double d = H11;
+
+    const double tr_half = 0.5 * (a + d);
+    const double diff_half = 0.5 * (a - d);
+    const double rad = std::sqrt(diff_half * diff_half + b * b);
+
+    double lam_plus = tr_half + rad;
+    double lam_minus = tr_half - rad;
+
+    auto e_plus = eigenvector_symmetric_2x2(a, b, d, lam_plus);
+    auto e_minus = eigenvector_symmetric_2x2(a, b, d, lam_minus);
+
+    CellMetric m;
+
+    // Sort by absolute curvature magnitude, descending.
+    if (std::abs(lam_plus) >= std::abs(lam_minus))
+    {
+        m.lambda1 = lam_plus;
+        m.lambda2 = lam_minus;
+        m.dir_strong = e_plus;
+        m.dir_weak = e_minus;
+    }
+    else
+    {
+        m.lambda1 = lam_minus;
+        m.lambda2 = lam_plus;
+        m.dir_strong = e_minus;
+        m.dir_weak = e_plus;
+    }
+
+    m.anis_ratio = std::sqrt(
+        (std::abs(m.lambda1) + 1.0e-12)
+        / (std::abs(m.lambda2) + 1.0e-12));
+
+    return m;
+}
+
+template <typename T>
+void print_vector_diagnostics(std::span<const T> values,
+                              const std::string& name)
+{
+  double local_min = std::numeric_limits<double>::infinity();
+  double local_max = -std::numeric_limits<double>::infinity();
+
+  long long local_total = static_cast<long long>(values.size());
+  long long local_finite = 0;
+  long long local_nan = 0;
+  long long local_posinf = 0;
+  long long local_neginf = 0;
+  long long local_zero = 0;
+
+  for (const auto& z : values)
+  {
+    const double v = std::real(z);
+
+    if (std::isnan(v))
+    {
+      ++local_nan;
+    }
+    else if (std::isinf(v))
+    {
+      if (v > 0.0)
+        ++local_posinf;
+      else
+        ++local_neginf;
+    }
+    else
+    {
+      ++local_finite;
+      local_min = std::min(local_min, v);
+      local_max = std::max(local_max, v);
+
+      if (std::abs(v) < 1.0e-300)
+        ++local_zero;
+    }
+  }
+
+  double global_min = local_min;
+  double global_max = local_max;
+
+  long long global_total = 0;
+  long long global_finite = 0;
+  long long global_nan = 0;
+  long long global_posinf = 0;
+  long long global_neginf = 0;
+  long long global_zero = 0;
+
+  MPI_Allreduce(&local_min, &global_min, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+  MPI_Allreduce(&local_max, &global_max, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+
+  MPI_Allreduce(&local_total, &global_total, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(&local_finite, &global_finite, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(&local_nan, &global_nan, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(&local_posinf, &global_posinf, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(&local_neginf, &global_neginf, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(&local_zero, &global_zero, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+
+  if (dolfinx::MPI::rank(MPI_COMM_WORLD) == 0)
+  {
+    std::cout << name << " diagnostics:\n";
+    std::cout << "  total  = " << global_total << "\n";
+    std::cout << "  finite = " << global_finite << "\n";
+    std::cout << "  zero   = " << global_zero << "\n";
+    std::cout << "  nan    = " << global_nan << "\n";
+    std::cout << "  +inf   = " << global_posinf << "\n";
+    std::cout << "  -inf   = " << global_neginf << "\n";
+
+    if (global_finite > 0)
+      std::cout << "  finite range = [" << global_min << ", " << global_max << "]\n";
+    else
+      std::cout << "  finite range = <no finite values>\n";
+  }
+}
 
 template <std::floating_point X>
 std::shared_ptr<dolfinx::mesh::Mesh<X>> refine_around_circle(
@@ -394,6 +561,45 @@ int main(int argc, char* argv[])
       auto Wa = std::make_shared<fem::FunctionSpace<U>>(
           fem::create_functionspace<U>(mesh, Wa_el));
 
+      // -------------------------------------------------------------------------
+      // Spaces for Hessian-based drag metric
+      //
+      // PhiComp = CG3 scalar space
+      // Tspace  = DG0 tensor space, shape 2x2
+      // -------------------------------------------------------------------------
+
+      auto PhiComp_el = std::make_shared<fem::FiniteElement<U>>(P3);
+
+      auto PhiComp = std::make_shared<fem::FunctionSpace<U>>(
+          fem::create_functionspace<U>(mesh, PhiComp_el));
+
+      auto DG0 = basix::create_element<U>(
+          basix::element::family::P,
+          basix::cell::type::triangle,
+          0,
+          basix::element::lagrange_variant::unset,
+          basix::element::dpc_variant::unset,
+          true);   // discontinuous
+
+      auto T_el = std::make_shared<fem::FiniteElement<U>>(
+          DG0,
+          std::vector<std::size_t>{2, 2});
+
+      auto Tspace = std::make_shared<fem::FunctionSpace<U>>(
+          fem::create_functionspace<U>(mesh, T_el));
+
+      auto R_el = std::make_shared<fem::FiniteElement<U>>(DG0);
+
+      auto Rspace = std::make_shared<fem::FunctionSpace<U>>(
+          fem::create_functionspace<U>(mesh, R_el));
+
+      auto D_el = std::make_shared<fem::FiniteElement<U>>(
+          DG0,
+          std::vector<std::size_t>{2});
+
+      auto Dspace = std::make_shared<fem::FunctionSpace<U>>(
+          fem::create_functionspace<U>(mesh, D_el));
+
     // -------------------------------------------------------------------------
     // Coefficients
     // -------------------------------------------------------------------------
@@ -676,6 +882,392 @@ bb->interpolate(
       print_function_range(phi_fcn, "phi projected");
       print_function_range(theta_fcn, "theta projected");
 
+
+      // -------------------------------------------------------------------------
+      // Project phi_raw[0] into scalar CG3:
+      //
+      // Python equivalent:
+      //   PhiComp = FunctionSpace(mesh, "CG", 3)
+      //   phi_x_fcn = project(phi[0], PhiComp)
+      // -------------------------------------------------------------------------
+
+      fem::Form<T> a_phi_x_proj = fem::create_form<T>(
+          *form_stokes_a_phi_x_proj,
+          {PhiComp, PhiComp},
+          {},
+          {},
+          {},
+          {});
+
+      fem::Form<T> L_phi_x_proj = fem::create_form<T>(
+          *form_stokes_L_phi_x_proj,
+          {PhiComp},
+          {{"phi_for_x", phi_raw}},
+          {},
+          {},
+          {});
+
+      auto phi_x_fcn = std::make_shared<fem::Function<T>>(PhiComp);
+      phi_x_fcn->name = "phi_x";
+
+      solve_linear_system_checked(a_phi_x_proj, L_phi_x_proj, *phi_x_fcn, "project phi_x");
+      phi_x_fcn->x()->scatter_fwd();
+
+
+      // -------------------------------------------------------------------------
+      // Project Hessian grad(grad(phi_x_fcn)) into DG0 tensor space:
+      //
+      // Python equivalent:
+      //   Tspace = TensorFunctionSpace(mesh, "DG", 0)
+      //   H_phi_x = project(grad(grad(phi_x_fcn)), Tspace)
+      // -------------------------------------------------------------------------
+
+      fem::Form<T> a_H_phi_x = fem::create_form<T>(
+          *form_stokes_a_H_phi_x,
+          {Tspace, Tspace},
+          {},
+          {},
+          {},
+          {});
+
+      fem::Form<T> L_H_phi_x = fem::create_form<T>(
+          *form_stokes_L_H_phi_x,
+          {Tspace},
+          {{"phi_x_src", phi_x_fcn}},
+          {},
+          {},
+          {});
+
+      auto H_phi_x = std::make_shared<fem::Function<T>>(Tspace);
+      H_phi_x->name = "H_phi_x";
+
+      solve_linear_system_checked(a_H_phi_x, L_H_phi_x, *H_phi_x, "project Hessian phi_x");
+      H_phi_x->x()->scatter_fwd();
+
+      print_vector_diagnostics<T>(H_phi_x->x()->array(), "H_phi_x raw dofs");
+
+
+      // -------------------------------------------------------------------------
+      // Cellwise metric from DG0 tensor Hessian
+      // -------------------------------------------------------------------------
+
+    //   auto topology = mesh->topology();
+    //   const int tdim = topology->dim();
+
+    //   const auto cell_map = topology->index_map(tdim);
+    //   const std::int32_t num_owned_cells = cell_map->size_local();
+
+    //   std::vector<CellMetric> cell_metric(num_owned_cells);
+
+    //   const auto Hdofs = Tspace->dofmap();
+    //   const int Hbs = Hdofs->bs();
+
+    //   const auto& Hvals = H_phi_x->x()->array();
+
+    //   for (std::int32_t cell = 0; cell < num_owned_cells; ++cell)
+    //   {
+    //       const auto dofs = Hdofs->cell_dofs(cell);
+
+    //       std::array<double, 4> Hloc = {0.0, 0.0, 0.0, 0.0};
+
+    //       if (Hbs == 4 && dofs.size() == 1)
+    //       {
+    //           // Blocked tensor DG0 layout:
+    //           // one block dof per cell, block size 4.
+    //           const std::int32_t d = dofs[0];
+
+    //           Hloc[0] = std::real(Hvals[Hbs * d + 0]);
+    //           Hloc[1] = std::real(Hvals[Hbs * d + 1]);
+    //           Hloc[2] = std::real(Hvals[Hbs * d + 2]);
+    //           Hloc[3] = std::real(Hvals[Hbs * d + 3]);
+    //       }
+    //       else if (Hbs == 1 && dofs.size() >= 4)
+    //       {
+    //           // Unblocked fallback layout.
+    //           Hloc[0] = std::real(Hvals[dofs[0]]);
+    //           Hloc[1] = std::real(Hvals[dofs[1]]);
+    //           Hloc[2] = std::real(Hvals[dofs[2]]);
+    //           Hloc[3] = std::real(Hvals[dofs[3]]);
+    //       }
+    //       else
+    //       {
+    //           throw std::runtime_error(
+    //               "Unexpected DG0 tensor dof layout for H_phi_x");
+    //       }
+
+    //       // DG0 tensor in 2D has components:
+    //       //
+    //       // [H11, H12,
+    //       //  H21, H22]
+    //       //
+    //       // Same interpretation as your Python:
+    //       //
+    //       // Hmat = [[Hloc[0], Hloc[1]],
+    //       //         [Hloc[2], Hloc[3]]]
+    //       cell_metric[cell] = compute_metric_from_hessian(
+    //           Hloc[0],
+    //           Hloc[1],
+    //           Hloc[2],
+    //           Hloc[3]);
+    //   }
+
+
+
+    //   fem::Function<T> curvature(Rspace);
+    //   fem::Function<T> anis(Rspace);
+    //   fem::Function<T> strong_dir(Dspace);
+
+    //   curvature.name = "abs_lambda1";
+    //   anis.name = "anis_ratio";
+    //   strong_dir.name = "strong_hessian_direction";
+
+    //   auto curv_vals = curvature.x()->array();
+    //   auto anis_vals = anis.x()->array();
+    //   auto dir_vals = strong_dir.x()->array();
+
+    //   const auto Rdofs = Rspace->dofmap();
+    //   const int Rbs = Rdofs->bs();
+
+    //   const auto Ddofs = Dspace->dofmap();
+    //   const int Dbs = Ddofs->bs();
+
+    //   for (std::int32_t cell = 0; cell < num_owned_cells; ++cell)
+    //   {
+    //       const CellMetric& m = cell_metric[cell];
+
+    //       {
+    //           const auto dofs = Rdofs->cell_dofs(cell);
+    //           const std::int32_t d = dofs[0];
+
+    //           curv_vals[Rbs * d] = std::abs(m.lambda1);
+    //           anis_vals[Rbs * d] = m.anis_ratio;
+    //       }
+
+    //       {
+    //           const auto dofs = Ddofs->cell_dofs(cell);
+    //           const std::int32_t d = dofs[0];
+
+    //           if (Dbs == 2)
+    //           {
+    //               // Same as your Python quiver:
+    //               //
+    //               // U.append(abs(lam1) * e1[0])
+    //               // V.append(abs(lam1) * e1[1])
+    //               dir_vals[Dbs * d + 0] = std::abs(m.lambda1) * m.dir_strong[0];
+    //               dir_vals[Dbs * d + 1] = std::abs(m.lambda1) * m.dir_strong[1];
+    //           }
+    //           else
+    //           {
+    //               throw std::runtime_error(
+    //                   "Unexpected DG0 vector dof layout for strong_dir");
+    //           }
+    //       }
+    //   }
+
+    //   curvature.x()->scatter_fwd();
+    //   anis.x()->scatter_fwd();
+    //   strong_dir.x()->scatter_fwd();
+
+    // -------------------------------------------------------------------------
+    // Cellwise metric from DG0 tensor Hessian
+    // -------------------------------------------------------------------------
+
+    auto topology = mesh->topology();
+    const int tdim = topology->dim();
+
+    const auto cell_map = topology->index_map(tdim);
+    const std::int32_t num_owned_cells = cell_map->size_local();
+
+    const auto Hdofs = Tspace->dofmap();
+    const int Hbs = Hdofs->bs();
+
+    const auto Rdofs = Rspace->dofmap();
+    const int Rbs = Rdofs->bs();
+
+    const auto Ddofs = Dspace->dofmap();
+    const int Dbs = Ddofs->bs();
+
+    if (dolfinx::MPI::rank(MPI_COMM_WORLD) == 0)
+    {
+    std::cout << "num_owned_cells = " << num_owned_cells << "\n";
+    std::cout << "Hbs = " << Hbs << "\n";
+    std::cout << "Rbs = " << Rbs << "\n";
+    std::cout << "Dbs = " << Dbs << "\n";
+    }
+
+    const auto& Hvals = H_phi_x->x()->array();
+
+    fem::Function<T> curvature(Rspace);
+    fem::Function<T> anis(Rspace);
+    fem::Function<T> strong_dir(Dspace);
+
+    curvature.name = "abs_lambda1";
+    anis.name = "anis_ratio";
+    strong_dir.name = "strong_hessian_direction";
+
+    std::span<T> curv_vals = curvature.x()->array();
+    std::span<T> anis_vals = anis.x()->array();
+    std::span<T> dir_vals = strong_dir.x()->array();
+
+    for (std::int32_t cell = 0; cell < num_owned_cells; ++cell)
+    {
+    const auto hdofs = Hdofs->cell_dofs(cell);
+
+    std::array<double, 4> Hloc = {0.0, 0.0, 0.0, 0.0};
+
+    if (Hbs == 4 && hdofs.size() == 1)
+    {
+        const std::int32_t d = hdofs[0];
+
+        Hloc[0] = std::real(Hvals[4 * d + 0]);
+        Hloc[1] = std::real(Hvals[4 * d + 1]);
+        Hloc[2] = std::real(Hvals[4 * d + 2]);
+        Hloc[3] = std::real(Hvals[4 * d + 3]);
+    }
+    else if (Hbs == 1 && hdofs.size() >= 4)
+    {
+        Hloc[0] = std::real(Hvals[hdofs[0]]);
+        Hloc[1] = std::real(Hvals[hdofs[1]]);
+        Hloc[2] = std::real(Hvals[hdofs[2]]);
+        Hloc[3] = std::real(Hvals[hdofs[3]]);
+    }
+    else
+    {
+        throw std::runtime_error("Unexpected DG0 tensor dof layout for H_phi_x");
+    }
+
+    // Python equivalent:
+    //
+    // Hmat = [[Hloc[0], Hloc[1]],
+    //         [Hloc[2], Hloc[3]]]
+    //
+    // Hmat = 0.5 * (Hmat + Hmat.T)
+    const double Hxx = Hloc[0];
+    const double Hxy = 0.5 * (Hloc[1] + Hloc[2]);
+    const double Hyy = Hloc[3];
+
+    // Eigenvalues of symmetric 2x2 matrix:
+    //
+    // [Hxx Hxy]
+    // [Hxy Hyy]
+    const double tr_half = 0.5 * (Hxx + Hyy);
+    const double diff_half = 0.5 * (Hxx - Hyy);
+    const double rad = std::sqrt(diff_half * diff_half + Hxy * Hxy);
+
+    double lam_a = tr_half + rad;
+    double lam_b = tr_half - rad;
+
+    auto eigenvector = [](double a, double b, double d, double lambda)
+    {
+        std::array<double, 2> e = {b, lambda - a};
+
+        double n = std::sqrt(e[0] * e[0] + e[1] * e[1]);
+
+        if (n > 1.0e-14)
+        {
+        e[0] /= n;
+        e[1] /= n;
+        return e;
+        }
+
+        // Fallback for almost diagonal matrices
+        if (std::abs(a - lambda) <= std::abs(d - lambda))
+        return std::array<double, 2>{1.0, 0.0};
+
+        return std::array<double, 2>{0.0, 1.0};
+    };
+
+    std::array<double, 2> e_a = eigenvector(Hxx, Hxy, Hyy, lam_a);
+    std::array<double, 2> e_b = eigenvector(Hxx, Hxy, Hyy, lam_b);
+
+    double lambda1;
+    double lambda2;
+    std::array<double, 2> e1;
+    std::array<double, 2> e2;
+
+    // Sort by absolute curvature magnitude, descending
+    if (std::abs(lam_a) >= std::abs(lam_b))
+    {
+        lambda1 = lam_a;
+        lambda2 = lam_b;
+        e1 = e_a;
+        e2 = e_b;
+    }
+    else
+    {
+        lambda1 = lam_b;
+        lambda2 = lam_a;
+        e1 = e_b;
+        e2 = e_a;
+    }
+
+    const double anis_ratio = std::sqrt(
+        (std::abs(lambda1) + 1.0e-12)
+        / (std::abs(lambda2) + 1.0e-12));
+
+    // Debug first few cells
+    if (dolfinx::MPI::rank(MPI_COMM_WORLD) == 0 && cell < 10)
+    {
+        std::cout << "cell " << cell
+                << " H=[" << Hloc[0] << ", " << Hloc[1]
+                << "; " << Hloc[2] << ", " << Hloc[3] << "]"
+                << " sym=[" << Hxx << ", " << Hxy
+                << "; " << Hxy << ", " << Hyy << "]"
+                << " lambda1=" << lambda1
+                << " lambda2=" << lambda2
+                << " anis=" << anis_ratio
+                << " e1=(" << e1[0] << ", " << e1[1] << ")"
+                << "\n";
+    }
+
+    // Write abs(lambda1) and anis_ratio to scalar DG0 spaces
+    {
+        const auto rdofs = Rdofs->cell_dofs(cell);
+
+        if (Rbs == 1 && rdofs.size() >= 1)
+        {
+        const std::int32_t d = rdofs[0];
+
+        curv_vals[d] = std::abs(lambda1);
+        anis_vals[d] = anis_ratio;
+        }
+        else
+        {
+        throw std::runtime_error("Unexpected DG0 scalar dof layout");
+        }
+    }
+
+    // Write abs(lambda1) * strongest eigenvector to vector DG0 space
+    {
+        const auto ddofs = Ddofs->cell_dofs(cell);
+
+        if (Dbs == 2 && ddofs.size() >= 1)
+        {
+        const std::int32_t d = ddofs[0];
+
+        dir_vals[2 * d + 0] = std::abs(lambda1) * e1[0];
+        dir_vals[2 * d + 1] = std::abs(lambda1) * e1[1];
+        }
+        else if (Dbs == 1 && ddofs.size() >= 2)
+        {
+        dir_vals[ddofs[0]] = std::abs(lambda1) * e1[0];
+        dir_vals[ddofs[1]] = std::abs(lambda1) * e1[1];
+        }
+        else
+        {
+        throw std::runtime_error("Unexpected DG0 vector dof layout");
+        }
+    }
+    }
+
+    curvature.x()->scatter_fwd();
+    anis.x()->scatter_fwd();
+    strong_dir.x()->scatter_fwd();
+
+    print_vector_diagnostics<T>(curvature.x()->array(), "curvature abs_lambda1 dofs");
+    print_vector_diagnostics<T>(anis.x()->array(), "anis_ratio dofs");
+    print_vector_diagnostics<T>(strong_dir.x()->array(), "strong_dir dofs");
+
     // -------------------------------------------------------------------------
     // Write output
     // -------------------------------------------------------------------------
@@ -692,6 +1284,21 @@ bb->interpolate(
 
       io::VTKFile thetafile(MPI_COMM_WORLD, "results-Stokes/theta.pvd", "w");
       thetafile.write<T>({std::cref(theta_fcn)}, 0.0);
+
+      io::VTKFile phixfile(MPI_COMM_WORLD, "results-Stokes/phi_x.pvd", "w");
+      phixfile.write<T>({std::cref(*phi_x_fcn)}, 0.0);
+
+      io::VTKFile hfile(MPI_COMM_WORLD, "results-Stokes/H_phi_x.pvd", "w");
+      hfile.write<T>({std::cref(*H_phi_x)}, 0.0);
+
+      io::VTKFile curvfile(MPI_COMM_WORLD, "results-Stokes/curvature.pvd", "w");
+      curvfile.write<T>({std::cref(curvature)}, 0.0);
+
+      io::VTKFile anisfile(MPI_COMM_WORLD, "results-Stokes/anis_ratio.pvd", "w");
+      anisfile.write<T>({std::cref(anis)}, 0.0);
+
+      io::VTKFile dirfile(MPI_COMM_WORLD, "results-Stokes/strong_hessian_direction.pvd", "w");
+      dirfile.write<T>({std::cref(strong_dir)}, 0.0);
 
       if (dolfinx::MPI::rank(MPI_COMM_WORLD) == 0)
       {
