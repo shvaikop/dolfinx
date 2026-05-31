@@ -1,8 +1,34 @@
+import argparse
+
 import gmsh
 import meshio
 import numpy as np
 
-# Rectengular Domain
+
+parser = argparse.ArgumentParser(
+    description="Generate a 2D rectangle-with-circle Stokes mesh using Gmsh."
+)
+
+parser.add_argument(
+    "--mesh-size",
+    type=float,
+    default=0.15,
+    help="Target mesh size. Default: 0.03",
+)
+
+parser.add_argument(
+    "--basename",
+    type=str,
+    default="stokes_drag_mesh",
+    help="Output basename without extension. Default: stokes_drag_mesh",
+)
+
+args = parser.parse_args()
+
+mesh_size = args.mesh_size
+basename = args.basename
+
+# Rectangular domain
 L = 4.0
 H = 4.0
 
@@ -11,16 +37,13 @@ xc = 1.0
 yc = 2.0
 rc = 0.2
 
-# The mesh size
-mesh_size = 0.12
-
 gmsh.initialize()
 gmsh.option.setNumber("General.Terminal", 1)
 
 model = gmsh.model
 model.add("stokes_drag")
 
-# Uses Gmsh OpenCASCADE geometry kernel?
+# Use Gmsh OpenCASCADE geometry kernel
 rect = model.occ.addRectangle(0.0, 0.0, 0.0, L, H)
 circle = model.occ.addDisk(xc, yc, 0.0, rc, rc)
 
@@ -39,11 +62,15 @@ for dim, tag in model.getEntities(0):
 
 # Generate the mesh
 model.mesh.generate(2)
-gmsh.write("stokes_drag_mesh.msh")
+
+msh_filename = f"{basename}.msh"
+xdmf_filename = f"{basename}.xdmf"
+
+gmsh.write(msh_filename)
 gmsh.finalize()
 
-# Read the .msh file using meshio and convert it to .xdmf and .h5 file
-msh = meshio.read("stokes_drag_mesh.msh")
+# Read the .msh file using meshio and convert it to .xdmf and .h5
+msh = meshio.read(msh_filename)
 
 triangle_cells = None
 
@@ -58,9 +85,13 @@ if triangle_cells is None:
 points_2d = msh.points[:, :2]
 
 meshio.write(
-    "stokes_drag_mesh.xdmf",
+    xdmf_filename,
     meshio.Mesh(
         points=points_2d,
-        cells=[("triangle", triangle_cells)]
-    )
+        cells=[("triangle", triangle_cells)],
+    ),
 )
+
+print(f"Wrote {msh_filename}")
+print(f"Wrote {xdmf_filename}")
+print(f"mesh_size = {mesh_size}")

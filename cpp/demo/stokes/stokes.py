@@ -5,6 +5,7 @@ from ufl import (
     Coefficient,
     Constant,
     FunctionSpace,
+    FacetNormal,
     Mesh,
     TestFunctions,
     TestFunction,
@@ -188,6 +189,42 @@ a_H_phi_x = inner(H_trial, H_test) * dx
 L_H_phi_x = inner(grad(grad(phi_x_src)), H_test) * dx
 
 
+# DG0El = element("DG", "triangle", 0)
+# WDG = FunctionSpace(mesh, DG0El)
+# elm_drag = TestFunction(WDG)
+#
+# n = FacetNormal(mesh)
+#
+# u_drag = Coefficient(V)
+# p_drag = Coefficient(Q)
+# drag_dir = Coefficient(V)
+#
+# J_drag_local = elm_drag * bb * inner(grad(u_drag) * n - p_drag * n, drag_dir) * ds
+
+
+DG0El = element("DG", "triangle", 0)
+Rspace = FunctionSpace(mesh, DG0El)
+elm_drag = TestFunction(Rspace)
+
+n = FacetNormal(mesh)
+
+u_drag = Coefficient(V)
+p_drag = Coefficient(Q)
+drag_dir = Coefficient(V)
+
+J_drag_viscous_local = (
+        elm_drag * bb * inner(grad(u_drag) * n, drag_dir) * ds
+)
+
+J_drag_pressure_local = (
+        elm_drag * bb * inner(-p_drag * n, drag_dir) * ds
+)
+
+J_drag_total_local = (
+        elm_drag * bb * inner(grad(u_drag) * n - p_drag * n, drag_dir) * ds
+)
+
+
 # Exported forms
 forms = [
     a,
@@ -202,4 +239,8 @@ forms = [
     L_phi_x_proj,
     a_H_phi_x,
     L_H_phi_x,
+    # J_drag_local
+    J_drag_viscous_local,
+    J_drag_pressure_local,
+    J_drag_total_local
 ]
